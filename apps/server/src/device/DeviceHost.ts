@@ -135,11 +135,12 @@ export interface DeviceOperations {
   /**
    * For hosts that run one agent-device daemon per device instead of one per
    * host. `agentDeviceId` is the id agent-device selects the device by, when
-   * it differs from the host's device id.
+   * it differs from the host's device id. Null leaves the device to the host's
+   * own daemon, for hosts where only some devices need a binding of their own.
    */
   readonly agentEndpoint?: (
     deviceId: string,
-  ) => Effect.Effect<AgentDeviceBinding, DeviceHostUnavailableError>;
+  ) => Effect.Effect<AgentDeviceBinding | null, DeviceHostUnavailableError>;
   /**
    * Set by hosts that end devices on their own (Expo stops sessions at their
    * limits), so a session on a device the host stops listing is dropped.
@@ -180,6 +181,14 @@ export interface DeviceHostReady {
     hubPath: string,
     search: URLSearchParams,
   ) => Effect.Effect<HubUpstream | null>;
+  /**
+   * Routes some proxied hub requests itself, for a host whose hub serves the rest:
+   * undefined sends the request to `hub.origin`, null answers that nothing serves it.
+   */
+  readonly overrideUpstream?: (
+    hubPath: string,
+    search: URLSearchParams,
+  ) => Effect.Effect<HubUpstream | null | undefined>;
 }
 
 export interface DeviceHostAgentReady extends DeviceHostReady {

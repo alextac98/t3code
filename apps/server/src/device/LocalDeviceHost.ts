@@ -17,6 +17,7 @@ import {
 import * as NetService from "@t3tools/shared/Net";
 import { isCommandAvailable } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -41,6 +42,7 @@ import { releaseAgentDeviceSession } from "./AgentDeviceTarget.ts";
 import * as DeviceHost from "./DeviceHost.ts";
 import { makeDeviceHubOperations } from "./DeviceHubOperations.ts";
 import { deviceHubNodeArgs } from "./deviceHubNodeArgs.ts";
+import * as LinuxSimulators from "./LinuxSimulators.ts";
 import {
   agentDeviceStateDir,
   type DeviceToolPaths,
@@ -107,6 +109,8 @@ interface RunningHost {
   readonly hub: HubProcess;
   readonly agentDevice: DeviceHost.AgentDeviceEndpoint | null;
   readonly helpers: DeviceHost.DeviceHostReady["helpers"];
+  /** crabapple, which serves this Linux machine's iOS Simulators; null elsewhere. */
+  readonly simulators: LinuxSimulators.SimulatorServer | null;
 }
 
 const platformReason = Effect.fn("LocalDeviceHost.platformReason")(function* (
@@ -114,6 +118,10 @@ const platformReason = Effect.fn("LocalDeviceHost.platformReason")(function* (
 ): Effect.fn.Return<string | null, never, FileSystem.FileSystem | Path.Path> {
   const hostPlatform = yield* HostProcess.Platform;
   if (platform === "ios") {
+    if (hostPlatform === "linux")
+      return (yield* isCommandAvailable(LinuxSimulators.CRABAPPLE_COMMAND))
+        ? null
+        : "iOS Simulators need macOS with Xcode, or crabapple on Linux.";
     if (hostPlatform !== "darwin") return "iOS Simulators need macOS with Xcode.";
     if (!(yield* isCommandAvailable("xcrun"))) return "Xcode command line tools were not found.";
     return null;
@@ -287,6 +295,12 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const currentHostEnvironment = currentSdk.pipe(
     Effect.map((sdk) => deviceHostEnvironment(environment, sdk.root, hostPlatform, path)),
   );
+  const secureRandom = yield* SecureRandom.SecureRandom;
+  const simulatorServices = yield* Effect.context<
+    FileSystem.FileSystem | Path.Path | ProcessRunner.ProcessRunner
+  >();
+  const knownSimulators = new Set<string>();
+  const simulatorConnections = new Map<string, { daemon: string; session: string }>();
   const startLock = yield* Semaphore.make(1);
   const runningRef = yield* Ref.make<RunningHost | null>(null);
   const restartDelayRef = yield* Ref.make(0);
@@ -836,6 +850,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       const next: RunningHost = {
         hub,
         agentDevice: running?.agentDevice ?? null,
+        simulators: running?.simulators ?? null,
         helpers: {
           serveSimAxSettings: axExists ? candidate.serveSimAxSettings : null,
           serveSimCli: cliExists ? candidate.serveSimCli : null,
@@ -849,8 +864,40 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     return next;
   });
 
+  // A failed start leaves the host usable for Android; listing then reports iOS as incomplete.
+  const withSimulators = Effect.fn("LocalDeviceHost.withSimulators")(function* (
+    running: RunningHost,
+  ) {
+    if (!(yield* platformAvailability("ios")).available || hostPlatform !== "linux") return running;
+    const alive = running.simulators
+      ? yield* running.simulators.child.isRunning.pipe(Effect.orElseSucceed(() => false))
+      : false;
+    if (alive) return running;
+    yield* LinuxSimulators.stopServer(running.simulators);
+    simulatorConnections.clear();
+    const simulators = yield* LinuxSimulators.spawnServer({
+      hostId,
+      env: yield* currentHostEnvironment,
+      cwd: workingDirectory,
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(NetService.NetService, net),
+      Effect.provideService(SecureRandom.SecureRandom, secureRandom),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.tapError((cause) => Effect.logWarning("crabapple did not start", { cause })),
+      Effect.orElseSucceed(() => null),
+    );
+    const next = { ...running, simulators };
+    yield* Ref.set(runningRef, next);
+    return next;
+  });
+
+  const ensureRunning = (
+    onPhase: (phase: "installing" | "starting", detail?: string) => Effect.Effect<void>,
+  ) => ensureHubReady(onPhase).pipe(Effect.flatMap(withSimulators));
+
   const ensureReady: DeviceHost.DeviceHost["Service"]["ensureReady"] = (onPhase) =>
-    startLock.withPermits(1)(ensureHubReady(onPhase).pipe(Effect.map(toReady)));
+    startLock.withPermits(1)(ensureRunning(onPhase).pipe(Effect.map(toReady)));
 
   const ensureAgentReady: DeviceHost.DeviceHost["Service"]["ensureAgentReady"] = (onPhase) =>
     startLock.withPermits(1)(
@@ -864,14 +911,15 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         >,
         DeviceHost.DeviceHostAgentReady
       > {
-        const running = yield* ensureHubReady(onPhase);
+        const running = yield* ensureRunning(onPhase);
         if (running.agentDevice) {
           const agentDevice = yield* startAgentDeviceDaemon(
             running.agentDevice,
             running.hub.nodePath,
           );
-          yield* Ref.set(runningRef, { ...running, agentDevice });
-          return { ...toReady(running), agentDevice };
+          const next = { ...running, agentDevice };
+          yield* Ref.set(runningRef, next);
+          return { ...toReady(next), agentDevice };
         }
         const installed = yield* isAgentDeviceInstalled(config.baseDir).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
@@ -936,7 +984,10 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
                   "emulator",
                   hostPlatform === "win32" ? "emulator.exe" : "emulator",
                 )
-              : command,
+              : // Linux has no xcrun; crabapple takes the same simctl arguments.
+                hostPlatform === "linux" && command === "xcrun" && args[0] === "simctl"
+                ? LinuxSimulators.CRABAPPLE_COMMAND
+                : command,
           args,
           cwd: workingDirectory,
           env: deviceHostEnvironment(environment, sdk.root, hostPlatform, path),
@@ -956,28 +1007,56 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       Effect.catch((cause) => Effect.succeed({ stdout: "", stderr: String(cause), code: 127 })),
     );
 
-  const toReady = (running: RunningHost): DeviceHost.DeviceHostReady => ({
-    hub: {
-      origin: running.hub.origin,
-      token: running.hub.token,
-    } satisfies DeviceHost.DeviceHubEndpoint,
-    devices: makeDeviceHubOperations({
+  const toReady = (running: RunningHost): DeviceHost.DeviceHostReady => {
+    const hubDevices = makeDeviceHubOperations({
       hostId,
       origin: running.hub.origin,
       token: running.hub.token,
       http: httpClient,
       run,
+      // The hub lists only Android here; crabapple lists this machine's iOS Simulators.
       platformAvailable: (platform) =>
-        platformAvailability(platform).pipe(Effect.map((availability) => availability.available)),
+        running.simulators && platform === "ios"
+          ? Effect.succeed(false)
+          : platformAvailability(platform).pipe(
+              Effect.map((availability) => availability.available),
+            ),
       avdsAvailable: currentSdk.pipe(Effect.map((sdk) => sdk.emulator)),
-    }),
-    nodePath: running.hub.nodePath,
-    run,
-    helpers: running.helpers,
-    ...(running.agentDevice
-      ? { releaseAgentSession: releaseAgentDeviceSession(httpClient, running.agentDevice) }
-      : {}),
-  });
+    });
+    const simulators = running.simulators
+      ? LinuxSimulators.make({
+          hostId,
+          hostLabel: LOCAL_DEVICE_HOST_LABEL,
+          server: running.simulators,
+          http: httpClient,
+          agent: running.agentDevice
+            ? {
+                endpoint: running.agentDevice,
+                nodePath: running.hub.nodePath,
+                env: environment,
+                stateDir: path.join(config.stateDir, "device", "simulators"),
+              }
+            : null,
+          known: knownSimulators,
+          connections: simulatorConnections,
+          services: simulatorServices,
+        })
+      : null;
+    return {
+      hub: {
+        origin: running.hub.origin,
+        token: running.hub.token,
+      } satisfies DeviceHost.DeviceHubEndpoint,
+      devices: simulators ? LinuxSimulators.mergeOperations(hubDevices, simulators) : hubDevices,
+      nodePath: running.hub.nodePath,
+      run,
+      helpers: running.helpers,
+      ...(simulators ? { overrideUpstream: simulators.upstream } : {}),
+      ...(running.agentDevice
+        ? { releaseAgentSession: releaseAgentDeviceSession(httpClient, running.agentDevice) }
+        : {}),
+    };
+  };
 
   const current: DeviceHost.DeviceHost["Service"]["current"] = Ref.get(runningRef).pipe(
     Effect.map((running) => (running ? toReady(running) : null)),
@@ -996,11 +1075,13 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     Effect.gen(function* () {
       const running = yield* Ref.getAndSet(runningRef, null);
       // Hub cleanup waits for its exit unbounded; it must not strand the detached agent daemon.
+      simulatorConnections.clear();
       yield* Effect.all(
         [
           stopHub(running?.hub).pipe(
             Effect.andThen(fs.remove(hubStatePath(), { force: true }).pipe(Effect.ignore)),
           ),
+          LinuxSimulators.stopServer(running?.simulators),
           stopAgentDeviceDaemon,
         ],
         { concurrency: "unbounded", discard: true },

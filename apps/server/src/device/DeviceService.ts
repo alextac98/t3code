@@ -1436,8 +1436,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   hostLabel: host.label,
                   reason: "Host configuration changed. Retry the operation.",
                 });
-              if (ready.devices.agentEndpoint) {
-                const endpoint = yield* ready.devices.agentEndpoint(input.deviceId);
+              const endpoint = ready.devices.agentEndpoint
+                ? yield* ready.devices.agentEndpoint(input.deviceId)
+                : null;
+              if (endpoint) {
                 return {
                   configPath: yield* configureAgent(input.hostId, endpoint, input.deviceId),
                   agentDeviceId: endpoint.agentDeviceId,

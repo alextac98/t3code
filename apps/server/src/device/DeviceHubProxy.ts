@@ -245,7 +245,11 @@ const handler = Effect.gen(function* () {
     });
   }
   // Hosts with several upstreams (one per cloud session) route and authenticate requests themselves.
-  const routed = ready.upstream ? yield* ready.upstream(hubPath, upstreamSearch) : undefined;
+  const routed = ready.upstream
+    ? yield* ready.upstream(hubPath, upstreamSearch)
+    : ready.overrideUpstream
+      ? yield* ready.overrideUpstream(hubPath, upstreamSearch)
+      : undefined;
   if (routed === null) {
     // A host that ends devices itself (a Simlock lease at its maximum age) may still list a
     // session on a device it no longer routes; refresh it so every client drops that session.
